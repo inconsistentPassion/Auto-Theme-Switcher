@@ -24,6 +24,9 @@ namespace AutoThemeSwitcher.Services
         private const double ChangeThreshold = 0.001; // ~111 meters
         private const int CacheExpirationHours = 6;
 
+        // Shared options — avoids allocating a new instance every save
+        private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
         private double? _latitude;
         private double? _longitude;
         private string _displayName = string.Empty;
@@ -33,6 +36,8 @@ namespace AutoThemeSwitcher.Services
         public double? Longitude => _longitude;
         public string DisplayName => _displayName;
         public bool HasLocation => _latitude.HasValue && _longitude.HasValue;
+
+        public bool IsStale => DateTime.UtcNow.Subtract(_lastFetch).TotalHours >= CacheExpirationHours;
 
         /// <summary>
         /// Fetches current location from Windows geolocation API.
@@ -53,7 +58,6 @@ namespace AutoThemeSwitcher.Services
                 newLat = position.Coordinate.Point.Position.Latitude;
                 newLon = position.Coordinate.Point.Position.Longitude;
 
-                // Reverse geocode with timeout
                 var geopoint = new Geopoint(new BasicGeoposition
                 {
                     Latitude = newLat.Value,
@@ -75,7 +79,7 @@ namespace AutoThemeSwitcher.Services
                     newName = $"({newLat:F2}, {newLon:F2})";
 
                 fetched = true;
-                _lastFetch = DateTime.Now;
+                _lastFetch = DateTime.UtcNow;
             }
             catch (Exception ex)
             {
@@ -106,11 +110,6 @@ namespace AutoThemeSwitcher.Services
             Debug.WriteLine($"Location updated: {_displayName}");
         }
 
-        /// <summary>
-        /// Returns true if it's time to re-check location (based on interval).
-        /// </summary>
-        public bool IsStale => DateTime.Now.Subtract(_lastFetch).TotalHours >= CacheExpirationHours;
-
         private static string DataFolder =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AutoThemeSwitcher");
 
@@ -121,14 +120,15 @@ namespace AutoThemeSwitcher.Services
             try
             {
                 Directory.CreateDirectory(DataFolder);
+                var now = DateTime.UtcNow;
                 var data = new LocationData
                 {
                     Latitude = _latitude!.Value,
                     Longitude = _longitude!.Value,
                     Location = _displayName,
-                    LastUpdated = DateTime.Now
+                    LastUpdated = now
                 };
-                var json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
+                var json = JsonSerializer.Serialize(data, JsonOpts);
 
                 // Atomic write: write to temp, then move
                 var tmpFile = DataFile + ".tmp";
@@ -147,12 +147,13 @@ namespace AutoThemeSwitcher.Services
             {
                 if (!File.Exists(DataFile)) return;
                 var json = File.ReadAllText(DataFile);
-                var data = JsonSerializer.Deserialize<LocationData>(json);
+                var data = JsonSerializer.Deserialize<LocationData>(json, JsonOpts);
                 if (data != null)
                 {
                     _latitude = data.Latitude;
                     _longitude = data.Longitude;
                     _displayName = data.Location;
+                    _lastFetch = data.LastUpdated; // use stored timestamp for IsStale check
                     Debug.WriteLine($"Loaded cached location: {_displayName}");
                 }
             }

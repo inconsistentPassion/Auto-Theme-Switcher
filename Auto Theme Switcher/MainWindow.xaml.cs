@@ -13,7 +13,6 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Windows.ApplicationModel;
 using Windows.UI.ViewManagement;
 using WinRT;
 
@@ -24,7 +23,7 @@ namespace AutoThemeSwitcher
         #region Fields
 
         private const IconShowOptions ShowIconAndSystemMenu = IconShowOptions.ShowIconAndSystemMenu;
-        private const int TimerIntervalSeconds = 60; // 1 min is plenty — theme changes ~twice/day
+        private const int TimerIntervalSeconds = 60;
 
         private WindowsSystemDispatcherQueueHelper? _wsdqHelper;
         private DesktopAcrylicController? _backdropController;
@@ -35,10 +34,20 @@ namespace AutoThemeSwitcher
         private NotifyIcon _trayIcon;
 
         private readonly LocationService _locationService = new();
+        private readonly ReadingModeService _readingModeService = new();
         private SunCalculator.SunTimes _sunTimes;
         private bool _isClosing;
         private bool _isThemeChanging;
         private bool _isAutomationEnabled;
+        private bool _isRefreshing;
+
+        // Cached references — avoids repeated P/Invoke lookups
+        private AppWindow? _cachedAppWindow;
+        private IntPtr _cachedHwnd;
+
+        // Pre-allocated brushes to avoid allocation per UpdateUI call
+        private static readonly SolidColorBrush DarkBrush = new(Color.FromArgb(0xFF, 0x1F, 0x29, 0x37));
+        private static readonly SolidColorBrush LightBrush = new(Color.FromArgb(0xFF, 0xFB, 0xBF, 0x24));
 
         #endregion
 
@@ -49,6 +58,9 @@ namespace AutoThemeSwitcher
 
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
 
         #endregion
 
@@ -77,12 +89,34 @@ namespace AutoThemeSwitcher
             _ = InitializeStartupTaskAsync();
         }
 
+        #region Cached Window Access
+
+        /// <summary>
+        /// Returns cached AppWindow + hwnd. Avoids repeated WinRT interop lookups.
+        /// </summary>
+        private (AppWindow appWindow, IntPtr hwnd) GetAppWindow()
+        {
+            if (_cachedAppWindow == null)
+            {
+                _cachedHwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                var windowId = Win32Interop.GetWindowIdFromWindow(_cachedHwnd);
+                _cachedAppWindow = AppWindow.GetFromWindowId(windowId);
+            }
+            return (_cachedAppWindow, _cachedHwnd);
+        }
+
+        #endregion
+
         #region Initialization
 
         private void InitializeTrayIcon()
         {
             _trayIcon = new NotifyIcon();
-            string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+
+            // In single-file publish, AppContext.BaseDirectory points to temp extraction dir.
+            // Use the real exe directory instead.
+            string exeDir = Path.GetDirectoryName(ThemeManager.GetExecutablePath()) ?? AppContext.BaseDirectory;
+            string iconPath = Path.Combine(exeDir, "Assets", "app.ico");
 
             if (File.Exists(iconPath))
             {
@@ -101,9 +135,21 @@ namespace AutoThemeSwitcher
             menu.Items.Add("Open Auto Theme Switcher", null, (s, e) => ShowWindow());
             menu.Items.Add("Toggle Theme", null, (s, e) => ToggleTheme());
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Refresh Location", null, async (s, e) => await RefreshLocationAndTimesAsync());
+
+            var readingModeItem = new ToolStripMenuItem("Reading Mode");
+            readingModeItem.Click += (s, e) => ToggleReadingMode();
+            readingModeItem.Checked = _readingModeService.IsActive;
+            menu.Items.Add(readingModeItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Refresh Location", null, (s, e) => _ = RefreshLocationAndTimesAsync());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => QuitApplication());
+
+            _readingModeService.StateChanged += (s, isActive) =>
+            {
+                readingModeItem.Checked = isActive;
+            };
             _trayIcon.ContextMenuStrip = menu;
         }
 
@@ -117,18 +163,18 @@ namespace AutoThemeSwitcher
             }
             var hIcon = bitmap.GetHicon();
             var icon = Icon.FromHandle(hIcon);
-            // Note: in production, call DestroyIcon(hIcon) to avoid GDI leak.
-            // For a fallback icon shown once, this is acceptable.
-            return icon;
+            // Clone to detach from the HICON, then destroy the original
+            var cloned = (Icon)icon.Clone();
+            icon.Dispose();
+            DestroyIcon(hIcon);
+            return cloned;
         }
 
         private void SetWindowPositionAndSize()
         {
             try
             {
-                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-                var appWindow = AppWindow.GetFromWindowId(windowId);
+                var (appWindow, hwnd) = GetAppWindow();
 
                 float dpi = GetDpiForWindow(hwnd);
                 float scale = dpi / 96f;
@@ -246,7 +292,8 @@ namespace AutoThemeSwitcher
         {
             try
             {
-                bool shouldBeDark = _sunTimes.IsDark(DateTime.Now);
+                var now = DateTime.Now;
+                bool shouldBeDark = _sunTimes.IsDark(now);
                 bool isDark = ThemeManager.IsDarkMode();
 
                 if (shouldBeDark != isDark)
@@ -286,6 +333,20 @@ namespace AutoThemeSwitcher
             }
         }
 
+        private void ToggleReadingMode()
+        {
+            _readingModeService.Toggle();
+
+            _dispatcherQueue?.TryEnqueue(() =>
+            {
+                ReadingModeToggleSwitch.IsOn = _readingModeService.IsActive;
+                ReadingIntensitySlider.IsEnabled = _readingModeService.IsActive;
+            });
+
+            string state = _readingModeService.IsActive ? "Reading mode ON" : "Reading mode OFF";
+            ShowNotification(state, "info");
+        }
+
         #endregion
 
         #region UI Updates
@@ -294,8 +355,10 @@ namespace AutoThemeSwitcher
         {
             try
             {
-                int hour = DateTime.Now.Hour;
-                string greeting = hour switch
+                // Single DateTime.Now read — avoids ~3 redundant calls per tick
+                var now = DateTime.Now;
+
+                string greeting = now.Hour switch
                 {
                     >= 5 and < 12 => "🌅 Good morning!",
                     >= 12 and < 17 => "☀️ Good afternoon!",
@@ -310,7 +373,6 @@ namespace AutoThemeSwitcher
                 SunriseTextBlock.Text = $"{_sunTimes.Sunrise:t}";
                 SunsetTextBlock.Text = $"{_sunTimes.Sunset:t}";
 
-                var now = DateTime.Now;
                 var nextSwitch = _sunTimes.GetNextSwitch(now);
                 NextSwitchTextBlock.Text = $"{nextSwitch:t}";
 
@@ -318,11 +380,7 @@ namespace AutoThemeSwitcher
                 ThemeStatusTextBlock.Text = isDark ? "Dark Mode" : "Light Mode";
 
                 if (ThemeIndicator != null)
-                {
-                    ThemeIndicator.Fill = isDark
-                        ? new SolidColorBrush(Color.FromArgb(0xFF, 0x1F, 0x29, 0x37))
-                        : new SolidColorBrush(Color.FromArgb(0xFF, 0xFB, 0xBF, 0x24));
-                }
+                    ThemeIndicator.Fill = isDark ? DarkBrush : LightBrush;
 
                 if (ThemeIcon != null)
                     ThemeIcon.Text = isDark ? "🌙" : "☀️";
@@ -346,7 +404,7 @@ namespace AutoThemeSwitcher
                 double totalMin = (nextSwitch - lastSwitch).TotalMinutes;
                 double elapsedMin = (now - lastSwitch).TotalMinutes;
 
-                if (totalMin <= 0) return; // guard against zero/negative
+                if (totalMin <= 0) return;
 
                 double progress = Math.Clamp(elapsedMin / totalMin * 100, 0, 100);
                 SwitchProgressBar.Value = progress;
@@ -405,9 +463,8 @@ namespace AutoThemeSwitcher
             if (_isClosing) return;
             e.Handled = true;
 
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-            AppWindow.GetFromWindowId(windowId).Hide();
+            var (appWindow, _) = GetAppWindow();
+            appWindow.Hide();
             _trayIcon.ShowBalloonTip(2000, "Auto Theme Switcher",
                 "Minimized to system tray", ToolTipIcon.Info);
         }
@@ -416,19 +473,22 @@ namespace AutoThemeSwitcher
         {
             var ctrl = Microsoft.UI.Input.InputKeyboardSource
                 .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control);
-            bool isCtrl = ctrl.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (!ctrl.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) return;
 
-            if (!isCtrl) return;
-
-            if (e.Key == Windows.System.VirtualKey.T)
+            switch (e.Key)
             {
-                e.Handled = true;
-                ToggleTheme();
-            }
-            else if (e.Key == Windows.System.VirtualKey.R)
-            {
-                e.Handled = true;
-                _ = RefreshLocationAndTimesAsync();
+                case Windows.System.VirtualKey.T:
+                    e.Handled = true;
+                    ToggleTheme();
+                    break;
+                case Windows.System.VirtualKey.R:
+                    e.Handled = true;
+                    _ = RefreshLocationAndTimesAsync();
+                    break;
+                case Windows.System.VirtualKey.E:
+                    e.Handled = true;
+                    ToggleReadingMode();
+                    break;
             }
         }
 
@@ -459,11 +519,44 @@ namespace AutoThemeSwitcher
             }
         }
 
-        private async void RefreshLocationButton_Click(object sender, RoutedEventArgs e)
-            => await RefreshLocationAndTimesAsync();
+        private void ReadingModeToggleSwitch_Toggled(object sender, RoutedEventArgs e)
+        {
+            var toggle = (ToggleSwitch)sender;
+            if (toggle.IsOn)
+            {
+                _readingModeService.Activate();
+                ReadingIntensitySlider.IsEnabled = true;
+                ShowNotification("Reading mode enabled", "info");
+            }
+            else
+            {
+                _readingModeService.Deactivate();
+                ReadingIntensitySlider.IsEnabled = false;
+                ShowNotification("Reading mode disabled", "info");
+            }
+        }
 
+        private void ReadingIntensitySlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+        {
+            if (!_readingModeService.IsActive) return;
+            var slider = (Slider)sender;
+
+            _readingModeService.UpdateIntensity(
+                sepia: slider.Value,
+                texture: slider.Value * 0.34);
+        }
+
+        private void RefreshLocationButton_Click(object sender, RoutedEventArgs e)
+            => _ = RefreshLocationAndTimesAsync();
+
+        /// <summary>
+        /// Debounced refresh — prevents stacking if user clicks rapidly or timer fires mid-refresh.
+        /// </summary>
         private async Task RefreshLocationAndTimesAsync()
         {
+            if (_isRefreshing) return;
+            _isRefreshing = true;
+
             LocationTextBlock.Text = "Refreshing location...";
             try
             {
@@ -478,6 +571,10 @@ namespace AutoThemeSwitcher
                 LocationTextBlock.Text = "Location unavailable";
                 ShowNotification("Failed to refresh location", "error");
             }
+            finally
+            {
+                _isRefreshing = false;
+            }
         }
 
         private async void StartupToggleSwitch_Toggled(object sender, RoutedEventArgs e)
@@ -485,25 +582,11 @@ namespace AutoThemeSwitcher
             bool enable = StartupToggleSwitch.IsOn;
             try
             {
-                var task = await StartupTask.GetAsync("MyStartupTask");
-                switch (task.State)
-                {
-                    case StartupTaskState.Disabled when enable:
-                        var newState = await task.RequestEnableAsync();
-                        StartupToggleSwitch.IsOn = (newState == StartupTaskState.Enabled);
-                        ShowNotification("Application will run on startup", "success");
-                        break;
-                    case StartupTaskState.Enabled when !enable:
-                        task.Disable();
-                        StartupToggleSwitch.IsOn = false;
-                        ShowNotification("Removed from startup", "info");
-                        break;
-                    case StartupTaskState.EnabledByPolicy:
-                    case StartupTaskState.DisabledByPolicy:
-                        StartupToggleSwitch.IsEnabled = false;
-                        ShowNotification("Startup is managed by system policy", "warning");
-                        break;
-                }
+                ThemeManager.SetStartupEnabled(enable);
+                StartupToggleSwitch.IsOn = ThemeManager.IsStartupEnabled();
+                ShowNotification(
+                    enable ? "Application will run on startup" : "Removed from startup",
+                    enable ? "success" : "info");
             }
             catch (Exception ex)
             {
@@ -514,12 +597,12 @@ namespace AutoThemeSwitcher
 
         private void MinimizeButton_Click(object sender, RoutedEventArgs e)
         {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-            AppWindow.GetFromWindowId(windowId).Hide();
+            var (appWindow, _) = GetAppWindow();
+            appWindow.Hide();
         }
 
         private void CloseButton_Click(object sender, RoutedEventArgs e) => QuitApplication();
+        private void QuitButton_Click(object sender, RoutedEventArgs e) => QuitApplication();
 
         #endregion
 
@@ -529,9 +612,7 @@ namespace AutoThemeSwitcher
         {
             try
             {
-                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
-                var appWindow = AppWindow.GetFromWindowId(windowId);
+                var (appWindow, hwnd) = GetAppWindow();
                 appWindow.Show();
                 WindowManagement.SetForegroundWindow(hwnd);
                 if (appWindow.Presenter is OverlappedPresenter p) p.Restore();
@@ -546,6 +627,7 @@ namespace AutoThemeSwitcher
         {
             _isClosing = true;
             _timer.Stop();
+            _readingModeService.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             Application.Current.Exit();
@@ -585,20 +667,6 @@ namespace AutoThemeSwitcher
     {
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-        [DllImport("user32.dll")]
-        private static extern bool IsIconic(IntPtr hWnd);
-
-        private const int SW_RESTORE = 9;
-
-        public static void BringWindowToFront(IntPtr hWnd)
-        {
-            if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
-            SetForegroundWindow(hWnd);
-        }
     }
 
     class WindowsSystemDispatcherQueueHelper

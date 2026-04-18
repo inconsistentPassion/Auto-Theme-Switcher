@@ -25,23 +25,37 @@ namespace AutoThemeSwitcher.Services
         private const int WM_SETTINGCHANGE = 0x001A;
         private const uint SMTO_NORMAL = 0x0;
 
+        // Cached to avoid allocating a new string on every broadcast
+        private static readonly string ImmersiveColorSet = "ImmersiveColorSet";
+        private static readonly IntPtr HwndBroadcast = new(HWND_BROADCAST);
+
+        // Cache dark mode state to reduce registry reads (60s timer ticks)
+        private static bool? _cachedIsDark;
+        private static DateTime _cacheTime;
+        private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(30);
+
         /// <summary>
         /// Returns true if the system is currently in dark mode.
-        /// Reads directly from the registry — no fragile color heuristic.
+        /// Uses a short-lived cache to avoid reading the registry every tick.
+        /// Cache is invalidated when SetTheme writes to registry.
         /// </summary>
         public static bool IsDarkMode()
         {
+            if (_cachedIsDark.HasValue && (DateTime.UtcNow - _cacheTime) < CacheTtl)
+                return _cachedIsDark.Value;
+
             try
             {
                 using var key = Registry.CurrentUser.OpenSubKey(ThemeRegPath);
-                var value = key?.GetValue("AppsUseLightTheme");
-                // 0 = dark, 1 = light (or null = default light)
-                return value is int v && v == 0;
+                _cachedIsDark = key?.GetValue("AppsUseLightTheme") is int v && v == 0;
             }
             catch
             {
-                return false;
+                _cachedIsDark = false;
             }
+
+            _cacheTime = DateTime.UtcNow;
+            return _cachedIsDark.Value;
         }
 
         /// <summary>
@@ -54,7 +68,6 @@ namespace AutoThemeSwitcher.Services
             {
                 int value = dark ? 0 : 1;
 
-                // Write both registry keys (system + apps)
                 using (var key = Registry.CurrentUser.CreateSubKey(ThemeRegPath, writable: true))
                 {
                     if (key != null)
@@ -64,22 +77,22 @@ namespace AutoThemeSwitcher.Services
                     }
                 }
 
-                // Broadcast to all windows so Explorer, Settings, etc. update
+                // Invalidate cache immediately after writing
+                _cachedIsDark = dark;
+                _cacheTime = DateTime.UtcNow;
+
                 SendMessageTimeout(
-                    new IntPtr(HWND_BROADCAST), WM_SETTINGCHANGE,
-                    IntPtr.Zero, "ImmersiveColorSet",
+                    HwndBroadcast, WM_SETTINGCHANGE,
+                    IntPtr.Zero, ImmersiveColorSet,
                     SMTO_NORMAL, 1000, out _);
 
-                // Update the WinUI app's own theme
                 dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
                 {
                     try
                     {
                         if (Application.Current != null)
-                        {
                             Application.Current.RequestedTheme =
                                 dark ? ApplicationTheme.Dark : ApplicationTheme.Light;
-                        }
                     }
                     catch (Exception ex)
                     {
@@ -93,17 +106,15 @@ namespace AutoThemeSwitcher.Services
             }
         }
 
-        /// <summary>
-        /// Toggle between light and dark.
-        /// </summary>
         public static void Toggle(DispatcherQueue? dispatcherQueue = null)
         {
             SetTheme(!IsDarkMode(), dispatcherQueue);
         }
 
-        #region Automation Setting (Registry)
+        #region Automation & Startup Settings (Registry)
 
         private const string AppRegPath = @"SOFTWARE\AutoThemeSwitcher";
+        private const string RunKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 
         public static bool LoadAutomationEnabled()
         {
@@ -114,7 +125,7 @@ namespace AutoThemeSwitcher.Services
             }
             catch
             {
-                return true; // default enabled
+                return true;
             }
         }
 
@@ -129,6 +140,56 @@ namespace AutoThemeSwitcher.Services
             {
                 Debug.WriteLine($"SaveAutomationEnabled failed: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Startup via Registry Run key (works in unpackaged/single-file mode).
+        /// Replaces MSIX StartupTask which requires AppxManifest.
+        /// </summary>
+        public static bool IsStartupEnabled()
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
+                return key?.GetValue("AutoThemeSwitcher") != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void SetStartupEnabled(bool enabled)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+                if (key == null) return;
+
+                if (enabled)
+                {
+                    string exePath = GetExecutablePath();
+                    key.SetValue("AutoThemeSwitcher", $"\"{exePath}\"", RegistryValueKind.String);
+                }
+                else
+                {
+                    key.DeleteValue("AutoThemeSwitcher", throwOnMissingValue: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"SetStartupEnabled failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Returns the real executable path, accounting for single-file extraction.
+        /// </summary>
+        public static string GetExecutablePath()
+        {
+            return System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                ?? Environment.ProcessPath
+                ?? AppContext.BaseDirectory;
         }
 
         #endregion

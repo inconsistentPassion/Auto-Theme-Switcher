@@ -1,18 +1,63 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace AutoThemeSwitcher.Services
 {
     /// <summary>
     /// Pure-math sunrise/sunset calculator using the NOAA solar equations.
     /// No UI or system dependencies — fully testable.
+    /// Trig-heavy results are cached per day to avoid redundant computation.
     /// </summary>
     public static class SunCalculator
     {
-        private const double ZenithDeg = 90.833; // official sunrise/sunset zenith
+        private const double ZenithDeg = 90.833;
+        private const double TwoPiOver365 = 2.0 * Math.PI / 365.0;
+        private const double DegToRad = Math.PI / 180.0;
 
         /// <summary>
-        /// Result of a sunrise/sunset calculation.
+        /// Cached NOAA intermediate values for a given day.
+        /// Avoids recomputing sin/cos on every 60-second tick.
         /// </summary>
+        private static class Cache
+        {
+            public static int CachedDayOfYear;
+            public static double EqTime;
+            public static double Declination;
+            public static bool Valid;
+
+            public static void Ensure(int dayOfYear)
+            {
+                if (CachedDayOfYear == dayOfYear && Valid) return;
+
+                double fy = TwoPiOver365 * (dayOfYear - 1);
+
+                double cosFY = Math.Cos(fy);
+                double sinFY = Math.Sin(fy);
+                double cos2FY = Math.Cos(2 * fy);
+                double sin2FY = Math.Sin(2 * fy);
+                double cos3FY = Math.Cos(3 * fy);
+                double sin3FY = Math.Sin(3 * fy);
+
+                EqTime = 229.18 * (
+                    0.000075
+                    + 0.001868 * cosFY
+                    - 0.032077 * sinFY
+                    - 0.014615 * cos2FY
+                    - 0.040849 * sin2FY);
+
+                Declination = 0.006918
+                    - 0.399912 * cosFY
+                    + 0.070257 * sinFY
+                    - 0.006758 * cos2FY
+                    + 0.000907 * sin2FY
+                    - 0.002697 * cos3FY
+                    + 0.00148 * sin3FY;
+
+                CachedDayOfYear = dayOfYear;
+                Valid = true;
+            }
+        }
+
         public readonly struct SunTimes
         {
             public DateTime Sunrise { get; }
@@ -26,80 +71,57 @@ namespace AutoThemeSwitcher.Services
                 IsValid = isValid;
             }
 
-            /// <summary>
-            /// Returns true if the given time is during "dark" (before sunrise or after sunset).
-            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool IsDark(DateTime now) => !IsValid || now < Sunrise || now >= Sunset;
 
-            /// <summary>
-            /// Returns the next theme-switch time (sunrise or sunset) after <paramref name="now"/>.
-            /// </summary>
             public DateTime GetNextSwitch(DateTime now)
             {
-                if (!IsValid) return now.Date.AddHours(6.5); // safe fallback
+                if (!IsValid) return now.Date.AddHours(6.5);
                 if (now < Sunrise) return Sunrise;
                 if (now < Sunset) return Sunset;
                 return Sunrise.AddDays(1);
             }
 
-            /// <summary>
-            /// Returns the last theme-switch time (sunrise or sunset) before or at <paramref name="now"/>.
-            /// </summary>
             public DateTime GetLastSwitch(DateTime now)
             {
-                if (!IsValid) return now.Date; // safe fallback
+                if (!IsValid) return now.Date;
                 if (now < Sunrise) return Sunset.AddDays(-1);
                 if (now < Sunset) return Sunrise;
                 return Sunset;
             }
         }
 
-        /// <summary>
-        /// Calculate sunrise and sunset for a given date and location.
-        /// Returns IsValid=false for polar regions where sun doesn't rise or set.
-        /// </summary>
         public static SunTimes Calculate(DateTime date, double latitude, double longitude)
         {
             try
             {
-                var localNoon = new DateTime(date.Year, date.Month, date.Day, 12, 0, 0, DateTimeKind.Local);
-                var utcNoon = localNoon.ToUniversalTime();
-                int dayOfYear = utcNoon.DayOfYear;
+                int dayOfYear = date.DayOfYear;
+                Cache.Ensure(dayOfYear);
 
-                double fractionalYear = (2 * Math.PI / 365) * (dayOfYear - 1 + (utcNoon.Hour - 12) / 24.0);
+                double eqTime = Cache.EqTime;
+                double declination = Cache.Declination;
 
-                double eqTime = 229.18 * (
-                    0.000075
-                    + 0.001868 * Math.Cos(fractionalYear)
-                    - 0.032077 * Math.Sin(fractionalYear)
-                    - 0.014615 * Math.Cos(2 * fractionalYear)
-                    - 0.040849 * Math.Sin(2 * fractionalYear));
+                double latRad = latitude * DegToRad;
+                double cosLat = Math.Cos(latRad);
+                double sinLat = Math.Sin(latRad);
+                double cosZenith = Math.Cos(ZenithDeg * DegToRad);
+                double cosDecl = Math.Cos(declination);
+                double sinDecl = Math.Sin(declination);
 
-                double declination = 0.006918
-                    - 0.399912 * Math.Cos(fractionalYear)
-                    + 0.070257 * Math.Sin(fractionalYear)
-                    - 0.006758 * Math.Cos(2 * fractionalYear)
-                    + 0.000907 * Math.Sin(2 * fractionalYear)
-                    - 0.002697 * Math.Cos(3 * fractionalYear)
-                    + 0.00148 * Math.Sin(3 * fractionalYear);
+                double cosHA = (cosZenith - sinLat * sinDecl) / (cosLat * cosDecl);
 
-                double latRad = latitude * Math.PI / 180.0;
-                double zenithRad = ZenithDeg * Math.PI / 180.0;
-
-                double cosHA = (Math.Cos(zenithRad) - Math.Sin(latRad) * Math.Sin(declination))
-                             / (Math.Cos(latRad) * Math.Cos(declination));
-
-                // Polar regions: sun never rises or never sets
                 if (cosHA < -1 || cosHA > 1)
                     return default;
 
-                double hourAngleDeg = Math.Acos(cosHA) * 180.0 / Math.PI;
+                double hourAngleDeg = Math.Acos(cosHA) * (180.0 / Math.PI);
 
                 double sunriseMinutesUTC = 720 - 4 * (longitude + hourAngleDeg) - eqTime;
                 double sunsetMinutesUTC = 720 - 4 * (longitude - hourAngleDeg) - eqTime;
 
-                var sunriseUtc = utcNoon.Date.AddMinutes(sunriseMinutesUTC);
-                var sunsetUtc = utcNoon.Date.AddMinutes(sunsetMinutesUTC);
+                // Use UTC midnight of the given date for consistent calculation
+                var utcDate = date.Date.ToUniversalTime();
+                var sunriseUtc = utcDate.AddMinutes(sunriseMinutesUTC);
+                var sunsetUtc = utcDate.AddMinutes(sunsetMinutesUTC);
 
                 var sunrise = TimeZoneInfo.ConvertTimeFromUtc(sunriseUtc, TimeZoneInfo.Local);
                 var sunset = TimeZoneInfo.ConvertTimeFromUtc(sunsetUtc, TimeZoneInfo.Local);
@@ -112,9 +134,6 @@ namespace AutoThemeSwitcher.Services
             }
         }
 
-        /// <summary>
-        /// Fallback times when location is unavailable.
-        /// </summary>
         public static SunTimes GetFallback(DateTime date)
         {
             var sunrise = date.Date.AddHours(6).AddMinutes(30);
